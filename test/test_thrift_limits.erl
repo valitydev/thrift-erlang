@@ -22,7 +22,9 @@
 -include("thrift_constants.hrl").
 -include("thrift_protocol.hrl").
 
--export([struct_info/1, record_name/1]).
+-export([struct_info/1, record_name/1, enum_info/1]).
+
+enum_info('Status') -> {enum, [{ok, 1}]}.
 
 struct_info('Node') ->
     {struct, struct, [
@@ -401,6 +403,59 @@ read_ordinary_nesting_test() ->
         {_, {ok, _}},
         thrift_protocol:read(Proto, {struct, struct, {?MODULE, 'Node'}})).
 
+%% The binary codec used by Woody RPC has its own read and skip implementation.
+
+strict_codec_message_limit_test() ->
+    Codec = thrift_strict_binary_codec,
+    Body = {struct, struct, [{1, required, string, value, undefined}]},
+    Value = {<<"payload">>},
+    Header = Codec:write_message_begin(Codec:new(), <<"request">>, ?tMessageType_CALL, 1),
+    {ok, Message0} = Codec:write(Header, Body, Value),
+    Message = Codec:write_message_end(Message0),
+    Size = byte_size(Message),
+    with_env(max_message_size, Size, fun() ->
+        {ok, _, Buffer0} = Codec:read_message_begin(<<Message/binary, Message/binary>>),
+        {ok, Value, Buffer1} = Codec:read(Buffer0, Body),
+        ?assertEqual({ok, ok, Message}, Codec:read_message_end(Buffer1))
+    end),
+    with_env(max_message_size, Size - 2, fun() ->
+        {ok, _, Buffer} = Codec:read_message_begin(Message),
+        ?assertEqual(
+            {error, {message_size_exceeds_maximum, Size - 2}},
+            Codec:read(Buffer, Body))
+    end).
+
+strict_codec_message_name_limit_test() ->
+    Codec = thrift_strict_binary_codec,
+    Name = binary:copy(<<"a">>, ?MAX_MESSAGE_NAME_SIZE),
+    Header = Codec:write_message_begin(Codec:new(), Name, ?tMessageType_CALL, 1),
+    ?assertMatch({ok, #protocol_message_begin{name = Name}, <<>>}, Codec:read_message_begin(Header)),
+    TooLong = Codec:write_message_begin(Codec:new(), <<Name/binary, "b">>, ?tMessageType_CALL, 1),
+    ?assertMatch({error, {message_name_too_long, _, _}}, Codec:read_message_begin(TooLong)).
+
+strict_codec_struct_boundary_test() ->
+    Codec = thrift_strict_binary_codec,
+    Body = {struct, struct, [{1, required, {enum, {?MODULE, 'Status'}}, status, undefined}]},
+    Header = Codec:write_message_begin(Codec:new(), <<"request">>, ?tMessageType_CALL, 1),
+    {ok, Message} = Codec:write(Header, Body, {ok}),
+    lists:foreach(fun(Limit) ->
+        with_env(max_message_size, Limit, fun() ->
+            {ok, _, Buffer} = Codec:read_message_begin(Message),
+            ?assertEqual({error, {message_size_exceeds_maximum, Limit}}, Codec:read(Buffer, Body)),
+            ?assertThrow({message_size_exceeds_maximum, Limit}, Codec:skip(Buffer, struct))
+        end)
+    end, [byte_size(Message) - 1, byte_size(Message) - 2]).
+
+strict_codec_read_and_skip_depth_limit_test() ->
+    Codec = thrift_strict_binary_codec,
+    Type = {struct, struct, {?MODULE, 'Node'}},
+    AtLimit = node_chain(?DEFAULT_RECURSION_DEPTH),
+    PastLimit = node_chain(?DEFAULT_RECURSION_DEPTH + 1),
+    ?assertMatch({ok, _, <<>>}, Codec:read(AtLimit, Type)),
+    ?assertEqual(<<>>, Codec:skip(AtLimit, struct)),
+    ?assertEqual({error, {protocol_error, max_skip_depth_exceeded}}, Codec:read(PastLimit, Type)),
+    ?assertThrow({protocol_error, max_skip_depth_exceeded}, Codec:skip(PastLimit, struct)).
+
 %% Framed transport frame size limit.
 
 framed_negative_frame_size_test() ->
@@ -428,6 +483,20 @@ framed_frame_size_limit_from_app_env_test() ->
         ?assertEqual(
             {error, {framing_error, frame_size_exceeds_maximum, 5, 4}},
             Result)
+    end).
+
+framed_read_preserves_transport_after_size_error_test() ->
+    {ok, Transport} = thrift_membuffer_transport:new(),
+    {ok, Writer0} = thrift_framed_transport:new(Transport),
+    {Writer1, ok} = thrift_transport:write(Writer0, <<"hello">>),
+    {Writer2, ok} = thrift_transport:flush(Writer1),
+    {_Writer3, {ok, Bytes}} = thrift_transport:close(Writer2),
+    with_env(max_frame_size, 4, fun() ->
+        {ok, Buffer} = thrift_membuffer_transport:new(Bytes),
+        {ok, Reader0} = thrift_framed_transport:new(Buffer),
+        {Reader1, Result} = thrift_transport:read(Reader0, 1),
+        ?assertEqual({error, {framing_error, frame_size_exceeds_maximum, 5, 4}}, Result),
+        ?assertMatch({_, {ok, _}}, thrift_transport:close(Reader1))
     end).
 
 client_util_multiplexed_accepts_max_message_size_test() ->
