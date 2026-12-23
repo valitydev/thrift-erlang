@@ -52,7 +52,9 @@
 -include("thrift_constants.hrl").
 -include("thrift_protocol.hrl").
 
--opaque buffer() :: binary().
+-record(read_window, {remaining, original, limit}).
+
+-opaque buffer() :: binary() | #read_window{}.
 
 -export_type([buffer/0]).
 
@@ -65,6 +67,9 @@ new(Buf) ->
     impl_transport_new(Buf).
 
 -spec close(buffer()) -> binary().
+close(#read_window{remaining = Remaining, original = Original, limit = Limit}) ->
+    Offset = Limit - byte_size(Remaining),
+    binary:part(Original, Offset, byte_size(Original) - Offset);
 close(Proto) ->
     Proto.
 
@@ -101,14 +106,29 @@ term_to_typeid({list, _}) -> ?tType_LIST.
 -spec read_message_begin(buffer()) ->
     {ok, #protocol_message_begin{}, buffer()} | {error, any()}.
 
-read_message_begin(IProto) ->
-    impl_read_message_begin(IProto).
+read_message_begin(Buffer0) ->
+    Buffer = close(Buffer0),
+    Max = application:get_env(thrift, max_message_size, ?DEFAULT_MAX_MESSAGE_SIZE),
+    %% Apply the ceiling to one message, not to the subsequent buffered messages.
+    case Buffer of
+        <<Prefix:Max/binary, _/binary>> when byte_size(Buffer) > Max ->
+            case impl_read_message_begin(Prefix) of
+                {ok, Message, Rest} ->
+                    {ok, Message, #read_window{remaining = Rest, original = Buffer, limit = Max}};
+                {error, truncated_message_header} ->
+                    {error, {message_size_exceeds_maximum, Max}};
+                Error ->
+                    Error
+            end;
+        _ ->
+            impl_read_message_begin(Buffer)
+    end.
 
 -spec read_message_end(buffer()) ->
     {ok, ok, buffer()}.
 
 read_message_end(IProto) ->
-    {ok, ok, IProto}.
+    {ok, ok, close(IProto)}.
 
 -spec read
         (buffer(), {struct, _Flavour, _Info}) ->
@@ -122,8 +142,17 @@ read_message_end(IProto) ->
         (buffer(), tprot_data_tag()) ->
             {ok, any(), buffer()} | {error, _Reason}.
 
+read(Window = #read_window{remaining = Remaining, limit = Limit}, Type) ->
+    case read(Remaining, Type) of
+        {ok, Data, Rest} ->
+            {ok, Data, Window#read_window{remaining = Rest}};
+        {error, truncated_data} ->
+            {error, {message_size_exceeds_maximum, Limit}};
+        Error ->
+            Error
+    end;
 read(IProto, Type) ->
-    try read_frag(IProto, Type, []) of
+    try read_frag(IProto, Type, [], ?DEFAULT_RECURSION_DEPTH) of
         {IProto2, Data} ->
             {ok, Data, IProto2}
     catch
@@ -131,9 +160,9 @@ read(IProto, Type) ->
             {error, Reason}
     end.
 
-read_union(IProto0, StructDef, Path) ->
+read_union(IProto0, StructDef, Path, Depth) ->
     % {IProto1, ok} = read_frag(IProto0, struct_begin),
-    {IProto1, Result} = read_union_loop(IProto0, StructDef, undefined, Path),
+    {IProto1, Result} = read_union_loop(IProto0, StructDef, undefined, Path, Depth),
     case Result of
       {_, _} ->
           {IProto1, Result};
@@ -141,14 +170,14 @@ read_union(IProto0, StructDef, Path) ->
           throw({invalid, Path, Result})
     end.
 
-read_struct(IProto0, StructDef, undefined, Path) ->
-    {IProto1, Acc} = read_struct_loop(IProto0, StructDef, 1, [], Path),
+read_struct(IProto0, StructDef, undefined, Path, Depth) ->
+    {IProto1, Acc} = read_struct_loop(IProto0, StructDef, 1, [], Path, Depth),
     Record = erlang:make_tuple(length(StructDef), undefined, Acc),
     {IProto1, validate_struct(StructDef, Record, 1, Path)};
-read_struct(IProto0, StructDef, Tag, Path) ->
+read_struct(IProto0, StructDef, Tag, Path, Depth) ->
     % If we want a tagged tuple, we need to offset all the tuple indices
     % by 1 to avoid overwriting the tag.
-    {IProto1, Acc} = read_struct_loop(IProto0, StructDef, 2, [{1, Tag}], Path),
+    {IProto1, Acc} = read_struct_loop(IProto0, StructDef, 2, [{1, Tag}], Path, Depth),
     Record = erlang:make_tuple(length(StructDef) + 1, undefined, fill_default_struct(2, StructDef, Acc)),
     {IProto1, validate_struct(StructDef, Record, 2, Path)}.
 
@@ -169,24 +198,27 @@ fill_default_struct(N, [FieldDef | Rest], Acc) ->
 -define(read_set(Etype, Size), ?read_byte(Etype), ?read_i32(Size)).
 -define(read_map(Ktype, Vtype, Size), ?read_byte(Ktype), ?read_byte(Vtype), ?read_i32(Size)).
 
-read_frag(IProto, {struct, union, {Module, StructName}}, Path) when
+read_frag(_Proto, _Type, _Path, Depth) when Depth =< 0 ->
+    throw({protocol_error, max_skip_depth_exceeded});
+read_frag(IProto, {struct, union, {Module, StructName}}, Path, Depth) when
   is_atom(Module), is_atom(StructName) ->
-    read_union(IProto, element(3, Module:struct_info(StructName)), Path);
-read_frag(IProto, {struct, _, {Module, StructName}}, Path) when
+    read_union(IProto, element(3, Module:struct_info(StructName)), Path, Depth);
+read_frag(IProto, {struct, _, {Module, StructName}}, Path, Depth) when
   is_atom(Module), is_atom(StructName) ->
-    read_struct(IProto, element(3, Module:struct_info(StructName)), Module:record_name(StructName), Path);
+    read_struct(IProto, element(3, Module:struct_info(StructName)), Module:record_name(StructName), Path, Depth);
 
-read_frag(IProto, {enum, {Module, EnumName}}, Path) when is_atom(Module) ->
+read_frag(IProto, {enum, {Module, EnumName}}, Path, _Depth) when is_atom(Module) ->
     read_enum(IProto, element(2, Module:enum_info(EnumName)), Path);
 
 read_frag(
     <<?read_list(EType, Size), IProto1/binary>> = IProto,
     {list, Type} = SType,
-    Path
-) ->
+    Path,
+    Depth
+) when Size >= 0 ->
     case term_to_typeid(Type) of
         EType ->
-            read_list_loop(IProto1, Type, Size, Path);
+            read_list_loop(IProto1, Type, Size, Path, Depth);
             % IProto3 = read_frag(IProto2, list_end),
         _ ->
             throw({unexpected, Path, SType, IProto})
@@ -195,11 +227,12 @@ read_frag(
 read_frag(
     <<?read_map(KType, VType, Size), IProto1/binary>> = IProto,
     {map, KeyType, ValType} = SType,
-    Path
-) ->
+    Path,
+    Depth
+) when Size >= 0 ->
     case KType =:= term_to_typeid(KeyType) andalso VType =:= term_to_typeid(ValType) of
         true ->
-            read_map_loop(IProto1, KeyType, ValType, Size, Path);
+            read_map_loop(IProto1, KeyType, ValType, Size, Path, Depth);
             % IProto3 = read_frag(IProto2, map_end),
         _ ->
             throw({unexpected, Path, SType, IProto})
@@ -208,91 +241,103 @@ read_frag(
 read_frag(
     <<?read_set(EType, Size), IProto1/binary>> = IProto,
     {set, Type} = SType,
-    Path
-) ->
+    Path,
+    Depth
+) when Size >= 0 ->
     case term_to_typeid(Type) of
         EType ->
-            read_set_loop(IProto1, Type, Size, Path);
+            read_set_loop(IProto1, Type, Size, Path, Depth);
             % IProto3 = read_frag(IProto2, set_end),
         _ ->
             throw({unexpected, Path, SType, IProto})
     end;
 
-read_frag(<<?read_byte(Byte), Proto/binary>>, bool, _) ->
+read_frag(<<?read_byte(Byte), Proto/binary>>, bool, _, _) ->
     {Proto, Byte /= 0};
-read_frag(<<?read_byte(Val), Proto/binary>>, byte, _) ->
+read_frag(<<?read_byte(Val), Proto/binary>>, byte, _, _) ->
     {Proto, Val};
-read_frag(<<?read_i16(Val), Proto/binary>>, i16, _) ->
+read_frag(<<?read_i16(Val), Proto/binary>>, i16, _, _) ->
     {Proto, Val};
-read_frag(<<?read_i32(Val), Proto/binary>>, i32, _) ->
+read_frag(<<?read_i32(Val), Proto/binary>>, i32, _, _) ->
     {Proto, Val};
-read_frag(<<?read_i64(Val), Proto/binary>>, i64, _) ->
+read_frag(<<?read_i64(Val), Proto/binary>>, i64, _, _) ->
     {Proto, Val};
-read_frag(<<?read_double(Val), Proto/binary>>, double, _) ->
+read_frag(<<?read_double(Val), Proto/binary>>, double, _, _) ->
     {Proto, Val};
-read_frag(<<?read_i32(Sz), Proto/binary>>, string, _) ->
+read_frag(<<?read_i32(Sz), Proto/binary>>, string, _, _) ->
     read_data(Proto, Sz);
 
-read_frag(IProto, {struct, union, StructDef}, Path) when is_list(StructDef) ->
+read_frag(IProto, {struct, union, StructDef}, Path, Depth) when is_list(StructDef) ->
     % reading w/o validation here for easier handling of replies in the client codec
-    read_union_loop(IProto, StructDef, undefined, Path);
-read_frag(IProto, {struct, _, StructDef}, Path) when is_list(StructDef) ->
-    read_struct(IProto, StructDef, undefined, Path);
+    read_union_loop(IProto, StructDef, undefined, Path, Depth);
+read_frag(IProto, {struct, _, StructDef}, Path, Depth) when is_list(StructDef) ->
+    read_struct(IProto, StructDef, undefined, Path, Depth);
 
-read_frag(Proto, Type, Path) ->
+read_frag(Buffer, Type, _Path, _Depth) when
+    (Type =:= bool orelse Type =:= byte orelse Type =:= i8), byte_size(Buffer) < 1;
+    Type =:= i16, byte_size(Buffer) < 2;
+    (Type =:= i32 orelse Type =:= string), byte_size(Buffer) < 4;
+    (Type =:= double orelse Type =:= i64), byte_size(Buffer) < 8 ->
+    throw(truncated_data);
+read_frag(Buffer, {Kind, _Type}, _Path, _Depth) when
+    (Kind =:= list orelse Kind =:= set), byte_size(Buffer) < 5 ->
+    throw(truncated_data);
+read_frag(Buffer, {map, _, _}, _Path, _Depth) when byte_size(Buffer) < 6 ->
+    throw(truncated_data);
+read_frag(Proto, Type, Path, _Depth) ->
     throw({unexpected, Path, Type, Proto}).
 
--spec read_list_loop(buffer(), any(), non_neg_integer(), [atom()]) -> {buffer(), [any()]}.
-read_list_loop(Proto0, ValType, Size, Path) ->
-    read_list_loop(Proto0, ValType, Size, [], Path).
+-spec read_list_loop(buffer(), any(), non_neg_integer(), [atom()], integer()) -> {buffer(), [any()]}.
+read_list_loop(Proto0, ValType, Size, Path, Depth) ->
+    read_list_loop(Proto0, ValType, Size, [], Path, Depth).
 
-read_list_loop(Proto0, _ValType, 0, List, _Path) ->
+read_list_loop(Proto0, _ValType, 0, List, _Path, _Depth) ->
     {Proto0, lists:reverse(List)};
-read_list_loop(Proto0, ValType, Left, List, Path) ->
-    {Proto1, Val} = read_frag(Proto0, ValType, Path),
-    read_list_loop(Proto1, ValType, Left - 1, [Val | List], Path).
+read_list_loop(Proto0, ValType, Left, List, Path, Depth) ->
+    {Proto1, Val} = read_frag(Proto0, ValType, Path, Depth - 1),
+    read_list_loop(Proto1, ValType, Left - 1, [Val | List], Path, Depth).
 
--spec read_map_loop(buffer(), any(), any(), non_neg_integer(), [atom()]) -> {buffer(), map()}.
-read_map_loop(Proto0, KeyType, ValType, Size, Path) ->
-    read_map_loop(Proto0, KeyType, ValType, Size, #{}, Path).
+-spec read_map_loop(buffer(), any(), any(), non_neg_integer(), [atom()], integer()) -> {buffer(), map()}.
+read_map_loop(Proto0, KeyType, ValType, Size, Path, Depth) ->
+    read_map_loop(Proto0, KeyType, ValType, Size, #{}, Path, Depth).
 
-read_map_loop(Proto0, _KeyType, _ValType, 0, Map, _Path) ->
+read_map_loop(Proto0, _KeyType, _ValType, 0, Map, _Path, _Depth) ->
     {Proto0, Map};
-read_map_loop(Proto0, KeyType, ValType, Left, Map, Path) ->
-    {Proto1, Key} = read_frag(Proto0, KeyType, Path),
-    {Proto2, Val} = read_frag(Proto1, ValType, Path),
-    read_map_loop(Proto2, KeyType, ValType, Left - 1, maps:put(Key, Val, Map), Path).
+read_map_loop(Proto0, KeyType, ValType, Left, Map, Path, Depth) ->
+    {Proto1, Key} = read_frag(Proto0, KeyType, Path, Depth - 1),
+    {Proto2, Val} = read_frag(Proto1, ValType, Path, Depth - 1),
+    read_map_loop(Proto2, KeyType, ValType, Left - 1, maps:put(Key, Val, Map), Path, Depth).
 
--spec read_set_loop(buffer(), any(), non_neg_integer(), [atom()]) -> {buffer(), ordsets:ordset(any())}.
-read_set_loop(Proto0, ValType, Size, Path) ->
-    read_set_loop(Proto0, ValType, Size, ordsets:new(), Path).
+-spec read_set_loop(buffer(), any(), non_neg_integer(), [atom()], integer()) -> {buffer(), ordsets:ordset(any())}.
+read_set_loop(Proto0, ValType, Size, Path, Depth) ->
+    read_set_loop(Proto0, ValType, Size, ordsets:new(), Path, Depth).
 
-read_set_loop(Proto0, _ValType, 0, Set, _Path) ->
+read_set_loop(Proto0, _ValType, 0, Set, _Path, _Depth) ->
     {Proto0, Set};
-read_set_loop(Proto0, ValType, Left, Set, Path) ->
-    {Proto1, Val} = read_frag(Proto0, ValType, Path),
-    read_set_loop(Proto1, ValType, Left - 1, ordsets:add_element(Val, Set), Path).
+read_set_loop(Proto0, ValType, Left, Set, Path, Depth) ->
+    {Proto1, Val} = read_frag(Proto0, ValType, Path, Depth - 1),
+    read_set_loop(Proto1, ValType, Left - 1, ordsets:add_element(Val, Set), Path, Depth).
 
-read_union_loop(<<?read_byte(?tType_STOP), IProto1/binary>>, _StructDef, Acc, _Path) ->
+read_union_loop(<<?read_byte(?tType_STOP), IProto1/binary>>, _StructDef, Acc, _Path, _Depth) ->
     % {IProto2, ok} = read_frag(IProto1, struct_end),
     {IProto1, Acc};
-read_union_loop(<<?read_byte(FType), ?read_i16(Fid), IProto1/binary>>, StructDef, Acc, Path) ->
+read_union_loop(<<?read_byte(FType), ?read_i16(Fid), IProto1/binary>>, StructDef, Acc, Path, Depth) ->
     case lists:keyfind(Fid, 1, StructDef) of
         {_, _Req, Type, Name, _Default} ->
             case term_to_typeid(Type) of
                 FType ->
-                    {IProto2, Val} = read_frag(IProto1, Type, [Name | Path]),
-                    read_union_loop(IProto2, StructDef, set_union_val(Name, Val, Acc), Path);
+                    {IProto2, Val} = read_frag(IProto1, Type, [Name | Path], Depth - 1),
+                    read_union_loop(IProto2, StructDef, set_union_val(Name, Val, Acc), Path, Depth);
                 _Expected ->
-                    IProto2 = skip_mistyped_field(IProto1, Name, FType),
-                    read_union_loop(IProto2, StructDef, Acc, Path)
+                    IProto2 = skip_mistyped_field(IProto1, Name, FType, Depth),
+                    read_union_loop(IProto2, StructDef, Acc, Path, Depth)
             end;
         _ ->
-            IProto2 = skip_unknown_field(IProto1, Fid, FType),
-            read_union_loop(IProto2, StructDef, Acc, Path)
+            IProto2 = skip_unknown_field(IProto1, Fid, FType, Depth),
+            read_union_loop(IProto2, StructDef, Acc, Path, Depth)
     end;
-read_union_loop(Proto, StructDef, _Acc, Path) ->
-    throw({unexpected, Path, StructDef, Proto}).
+read_union_loop(_Proto, _StructDef, _Acc, _Path, _Depth) ->
+    throw(truncated_data).
 
 
 set_union_val(Name, Val, undefined) ->
@@ -300,28 +345,28 @@ set_union_val(Name, Val, undefined) ->
 set_union_val(Name, Val, Acc) ->
     [{Name, Val} | Acc].
 
-read_struct_loop(<<?read_byte(?tType_STOP), IProto1/binary>>, _StructDef, _Offset, Acc, _Path) ->
+read_struct_loop(<<?read_byte(?tType_STOP), IProto1/binary>>, _StructDef, _Offset, Acc, _Path, _Depth) ->
     % {IProto2, ok} = read_frag(IProto1, struct_end),
     {IProto1, Acc};
-read_struct_loop(<<?read_byte(FType), ?read_i16(Fid), IProto1/binary>>, StructDef, Offset, Acc, Path) ->
+read_struct_loop(<<?read_byte(FType), ?read_i16(Fid), IProto1/binary>>, StructDef, Offset, Acc, Path, Depth) ->
     case find_struct_field(Fid, StructDef, Offset) of
         {Idx, Name, Type} ->
             case term_to_typeid(Type) of
                 FType ->
-                    {IProto2, Val} = read_frag(IProto1, Type, [Name | Path]),
+                    {IProto2, Val} = read_frag(IProto1, Type, [Name | Path], Depth - 1),
                     % {IProto3, ok} = read_frag(IProto2, field_end),
                     NewAcc = [{Idx, Val} | Acc],
-                    read_struct_loop(IProto2, StructDef, Offset, NewAcc, Path);
+                    read_struct_loop(IProto2, StructDef, Offset, NewAcc, Path, Depth);
                 _Expected ->
-                    IProto2 = skip_mistyped_field(IProto1, Name, FType),
-                    read_struct_loop(IProto2, StructDef, Offset, Acc, Path)
+                    IProto2 = skip_mistyped_field(IProto1, Name, FType, Depth),
+                    read_struct_loop(IProto2, StructDef, Offset, Acc, Path, Depth)
             end;
         _ ->
-            IProto2 = skip_unknown_field(IProto1, Fid, FType),
-            read_struct_loop(IProto2, StructDef, Offset, Acc, Path)
+            IProto2 = skip_unknown_field(IProto1, Fid, FType, Depth),
+            read_struct_loop(IProto2, StructDef, Offset, Acc, Path, Depth)
     end;
-read_struct_loop(Proto, StructDef, _Offset, _Acc, Path) ->
-    throw({unexpected, Path, StructDef, Proto}).
+read_struct_loop(_Proto, _StructDef, _Offset, _Acc, _Path, _Depth) ->
+    throw(truncated_data).
 
 find_struct_field(Fid, [{Fid, _, Type, Name, _} | _], Idx) ->
     {Idx, Name, Type};
@@ -330,15 +375,15 @@ find_struct_field(Fid, [_ | Rest], Idx) ->
 find_struct_field(_, [], _) ->
     false.
 
-skip_mistyped_field(IProto, Name, FType) ->
+skip_mistyped_field(IProto, Name, FType, Depth) ->
     FTypeAtom = typeid_to_atom(FType),
     error_logger:info_msg("Skipping field ~p with wrong type: ~p~n", [Name, FTypeAtom]),
-    skip(IProto, FTypeAtom).
+    skip(IProto, FTypeAtom, Depth - 1).
 
-skip_unknown_field(IProto, Fid, FType) ->
+skip_unknown_field(IProto, Fid, FType, Depth) ->
     FTypeAtom = typeid_to_atom(FType),
     error_logger:info_msg("Skipping unknown field [~p] with type: ~p~n", [Fid, FTypeAtom]),
-    skip(IProto, FTypeAtom).
+    skip(IProto, FTypeAtom, Depth - 1).
 
 validate_struct([], Record, _, _) ->
     Record;
@@ -358,61 +403,60 @@ read_enum(<<?read_i32(IVal), IProto2/binary>>, Fields, Path) ->
             {IProto2, EnumVal};
         _ ->
             throw({invalid, Path, IVal})
-    end.
+    end;
+read_enum(_Buffer, _Fields, _Path) ->
+    throw(truncated_data).
 
 -spec skip(buffer(), any()) -> buffer().
 
-skip(Proto0, struct) ->
-    % Proto1 = read_frag(Proto0, struct_begin),
-    Proto1 = skip_struct_loop(Proto0),
-    % Proto3 = read_frag(Proto2, struct_end),
-    Proto1;
-
-skip(<<?read_map(KType, VType, Size), Proto1/binary>>, map) ->
-    Proto2 = skip_map_loop(Proto1, KType, VType, Size),
-    % Proto3 = read_frag(Proto2, map_end),
-    Proto2;
-
-skip(<<?read_set(EType, Size), Proto1/binary>>, set) ->
-    Proto2 = skip_list_loop(Proto1, EType, Size),
-    % Proto3 = read_frag(Proto2, set_end),
-    Proto2;
-
-skip(<<?read_list(EType, Size), Proto1/binary>>, list) ->
-    Proto2 = skip_list_loop(Proto1, EType, Size),
-    % Proto3 = read_frag(Proto2, list_end),
-    Proto2;
-
-skip(Proto0, Type) when is_atom(Type) ->
-    {Proto1, _Ignore} = read_frag(Proto0, Type, []),
-    Proto1;
-
-skip(Proto0, Type) when is_integer(Type) ->
-    skip(Proto0, typeid_to_atom(Type));
-
+skip(Window = #read_window{remaining = Remaining}, Type) ->
+    try skip(Remaining, Type) of
+        Rest -> Window#read_window{remaining = Rest}
+    catch
+        throw:truncated_data -> throw({message_size_exceeds_maximum, Window#read_window.limit})
+    end;
 skip(Proto, Type) ->
+    skip(Proto, Type, ?DEFAULT_RECURSION_DEPTH).
+
+skip(_Proto, _Type, Depth) when Depth =< 0 ->
+    throw({protocol_error, max_skip_depth_exceeded});
+skip(Proto, struct, Depth) ->
+    skip_struct_loop(Proto, Depth);
+skip(<<?read_map(KType, VType, Size), Rest/binary>>, map, Depth) when Size >= 0 ->
+    skip_map_loop(Rest, KType, VType, Size, Depth);
+skip(<<?read_set(EType, Size), Rest/binary>>, set, Depth) when Size >= 0 ->
+    skip_list_loop(Rest, EType, Size, Depth);
+skip(<<?read_list(EType, Size), Rest/binary>>, list, Depth) when Size >= 0 ->
+    skip_list_loop(Rest, EType, Size, Depth);
+skip(Buffer, Type, _Depth) when
+    (Type =:= set orelse Type =:= list), byte_size(Buffer) < 5;
+    Type =:= map, byte_size(Buffer) < 6 ->
+    throw(truncated_data);
+skip(Proto, Type, Depth) when is_atom(Type) ->
+    {Rest, _Value} = read_frag(Proto, Type, [], Depth),
+    Rest;
+skip(Proto, Type, Depth) when is_integer(Type) ->
+    skip(Proto, typeid_to_atom(Type), Depth);
+skip(Proto, Type, _Depth) ->
     throw({unexpected, Proto, Type, []}).
 
-skip_struct_loop(<<?read_byte(?tType_STOP), Proto1/binary>>) ->
-    % {IProto2, ok} = read_frag(Proto1, struct_end),
-    Proto1;
-skip_struct_loop(<<?read_byte(FType), ?read_i16(_), Proto1/binary>>) ->
-    Proto2 = skip(Proto1, FType),
-    % Proto3 = read(Proto2, field_end),
-    skip_struct_loop(Proto2).
+skip_struct_loop(<<?read_byte(?tType_STOP), Rest/binary>>, _Depth) ->
+    Rest;
+skip_struct_loop(<<?read_byte(FType), ?read_i16(_), Rest/binary>>, Depth) ->
+    skip_struct_loop(skip(Rest, FType, Depth - 1), Depth);
+skip_struct_loop(_Proto, _Depth) ->
+    throw(truncated_data).
 
-skip_map_loop(Proto0, _, _, 0) ->
-    Proto0;
-skip_map_loop(Proto0, Ktype, Vtype, Size) ->
-    Proto1 = skip(Proto0, Ktype),
-    Proto2 = skip(Proto1, Vtype),
-    skip_map_loop(Proto2, Ktype, Vtype, Size - 1).
+skip_map_loop(Proto, _, _, 0, _Depth) ->
+    Proto;
+skip_map_loop(Proto, KType, VType, Size, Depth) ->
+    Rest = skip(Proto, KType, Depth - 1),
+    skip_map_loop(skip(Rest, VType, Depth - 1), KType, VType, Size - 1, Depth).
 
-skip_list_loop(Proto0, _, 0) ->
-    Proto0;
-skip_list_loop(Proto0, Etype, Size) ->
-    Proto1 = skip(Proto0, Etype),
-    skip_list_loop(Proto1, Etype, Size - 1).
+skip_list_loop(Proto, _, 0, _Depth) ->
+    Proto;
+skip_list_loop(Proto, EType, Size, Depth) ->
+    skip_list_loop(skip(Proto, EType, Depth - 1), EType, Size - 1, Depth).
 
 %%
 
@@ -422,18 +466,18 @@ skip_list_loop(Proto0, Etype, Size) ->
                             _SeqId :: integer()) -> buffer().
 
 write_message_begin(Proto, Name, Type, SeqId) ->
-    impl_write_message_begin(Proto, Name, Type, SeqId).
+    impl_write_message_begin(close(Proto), Name, Type, SeqId).
 
 -spec write_message_end(buffer()) -> buffer().
 
 write_message_end(Proto) ->
-    Proto.
+    close(Proto).
 
 -spec write(buffer(), any(), any()) -> {ok, buffer()} | {error, _Reason}.
 
 write(Proto, Type, Data) ->
     try
-        {ok, write_frag(Proto, Type, Data, [])}
+        {ok, write_frag(close(Proto), Type, Data, [])}
     catch
         {invalid, Path, _Type, Value} ->
             {error, {invalid, lists:reverse(Path), Value}}
@@ -763,48 +807,36 @@ impl_write_string(Trans, Bin) ->
 
 %%
 
-impl_read_message_begin(<<?read_i32(Sz), This1/binary>>) ->
-    impl_read_message_begin(This1, Sz).
+impl_read_message_begin(<<?read_i32(Version), Rest/binary>>) ->
+    impl_read_message_begin(Rest, Version);
+impl_read_message_begin(_) ->
+    {error, truncated_message_header}.
 
-impl_read_message_begin(This0, Sz) when Sz band ?VERSION_MASK =:= ?VERSION_1 ->
-    %% we're at version 1
-    {This1, Name} = impl_read_string(This0),
-    <<?read_i32(SeqId), This2/binary>> = This1,
-    {ok, #protocol_message_begin{name  = Name,
-                                 type  = Sz band ?TYPE_MASK,
-                                 seqid = SeqId},
-         This2};
-impl_read_message_begin(_This, Sz) when Sz < 0 ->
-    %% there's a version number but it's unexpected
-    {error, {bad_binary_protocol_version, Sz}};
-impl_read_message_begin(_This, _) ->
-    %% strict_read is true and there's no version header; that's an error
+impl_read_message_begin(Buffer, Version) when Version band ?VERSION_MASK =:= ?VERSION_1 ->
+    case Buffer of
+        <<?read_i32(Size), _/binary>> when Size < 0 ->
+            {error, {protocol_error, negative_size}};
+        <<?read_i32(Size), _/binary>> when Size > ?MAX_MESSAGE_NAME_SIZE ->
+            {error, {message_name_too_long, Size, ?MAX_MESSAGE_NAME_SIZE}};
+        <<?read_i32(Size), Name:Size/binary, ?read_i32(SeqId), Rest/binary>> ->
+            {ok, #protocol_message_begin{name = Name, type = Version band ?TYPE_MASK,
+                                         seqid = SeqId}, Rest};
+        _ ->
+            {error, truncated_message_header}
+    end;
+impl_read_message_begin(_Buffer, Version) when Version < 0 ->
+    {error, {bad_binary_protocol_version, Version}};
+impl_read_message_begin(_Buffer, _) ->
     {error, no_binary_protocol_version}.
 
-% impl_read(This, message_end) -> {This, ok};
-
-% impl_read(This, struct_begin) -> {This, ok};
-% impl_read(This, struct_end) -> {This, ok};
-
-% impl_read(This, field_end) -> {This, ok};
-
-% impl_read(This, map_end) -> {This, ok};
-
-% impl_read(This, list_end) -> {This, ok};
-
-% impl_read(This, set_end) -> {This, ok};
-
-impl_read_string(<<?read_i32(Sz), This/binary>>) ->
-    read_data(This, Sz).
-
--spec read_data(buffer(), non_neg_integer()) ->
-    {buffer(), binary()}.
-read_data(This, 0) ->
-    {This, <<>>};
-read_data(This, Len) ->
-  Give = min(byte_size(This), Len),
-  <<Result:Give/binary, Remaining/binary>> = This,
-  {Remaining, Result}.
+-spec read_data(binary(), integer()) -> {binary(), binary()}.
+read_data(_Buffer, Len) when Len < 0 ->
+    throw({protocol_error, negative_size});
+read_data(Buffer, Len) when Len =< byte_size(Buffer) ->
+    <<Result:Len/binary, Rest/binary>> = Buffer,
+    {Rest, Result};
+read_data(_Buffer, _Len) ->
+    throw(truncated_data).
 
 %%
 
